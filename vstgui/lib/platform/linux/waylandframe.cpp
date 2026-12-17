@@ -306,8 +306,7 @@ bool Frame::getCurrentMouseButtons (CButtonState& buttons) const
 //------------------------------------------------------------------------
 bool Frame::getCurrentModifiers (Modifiers& modifiers) const
 {
-	// TODO
-	return false;
+	return ChildWindow::getCurrentModifiers (modifiers);
 }
 
 //------------------------------------------------------------------------
