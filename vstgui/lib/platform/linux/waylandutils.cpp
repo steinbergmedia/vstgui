@@ -128,7 +128,6 @@ private:
 		uint32_t button {0};
 		uint32_t state {0};
 		uint32_t time {0};
-		uint32_t serial {0};
 		struct Axis
 		{
 			wl_fixed_t value {0};
@@ -298,7 +297,7 @@ void InputHandler::onPointerButton (void* data, wl_pointer* pointer, uint32_t se
 	}
 	if (state == WL_POINTER_BUTTON_STATE_PRESSED)
 	{
-		This->pointerEvent.serial = serial;
+		RunLoop::getClientContext ().setInputSerial (serial);
 		This->pointerEvent.buttonState |= (uint32_t)flag;
 	}
 	else
@@ -1070,6 +1069,7 @@ void KeyboardHandler::onKeyboardKey (void* data, struct wl_keyboard* wl_keyboard
 
 	if (state == WL_KEYBOARD_KEY_STATE_PRESSED)
 	{
+		RunLoop::getClientContext ().setInputSerial (serial);
 		xkb_keysym_t keysym = xkb_state_key_get_one_sym (This->xkb_state, key + 8);
 		// xkb_state_update_key (xkb_state, event.detail, isKeyDown ? XKB_KEY_DOWN : XKB_KEY_UP);
 		uint32_t utf32 = xkb_keysym_to_utf32 (keysym);
@@ -1111,6 +1111,7 @@ void KeyboardHandler::onKeyboardModifiers (void* data, struct wl_keyboard* wl_ke
 										   uint32_t mods_latched, uint32_t mods_locked,
 										   uint32_t group)
 {
+	RunLoop::getClientContext ().setInputSerial (serial);
 	auto* This = static_cast<KeyboardHandler*> (data);
 	// todo: what does this do??? Is it necessary? We assume it does! ;)
 	xkb_state_update_mask (This->xkb_state, mods_depressed, mods_latched, mods_locked, 0, 0, group);

@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "../../idatapackage.h"
 #include "iwaylandclientcontext.h"
 #include <memory>
 
@@ -25,6 +26,11 @@ public:
 	~WaylandClientContext ();
 
 	bool initWayland (wl_display* display);
+	void closeWayland ();
+
+	void setInputSerial (uint32_t serial);
+	bool setClipboard (const SharedPointer<IDataPackage>& data);
+	SharedPointer<IDataPackage> getClipboard () const;
 
 	// IWaylandClientContext
 	bool addListener (IContextListener* listener) override;
