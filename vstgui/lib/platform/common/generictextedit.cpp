@@ -8,11 +8,12 @@
 #include "../../controls/ctextlabel.h"
 #include "../../cframe.h"
 #include "../../cvstguitimer.h"
-#include "../../cdropsource.h"
+#include "../../cclipboard.h"
 #include "../../events.h"
 #include "../../cdrawcontext.h"
 #include "../../stringconvert.h"
 
+#include <algorithm>
 #include <numeric>
 #include <string>
 
@@ -509,7 +510,7 @@ void STBTextEditView::drawStyleChanged ()
 void STBTextEditView::selectAll ()
 {
 	editState.select_start = 0;
-	editState.select_end = static_cast<int> (getText ().length ());
+	editState.select_end = getLength (this);
 	onStateChanged ();
 }
 
@@ -527,19 +528,15 @@ bool STBTextEditView::doCut ()
 //-----------------------------------------------------------------------------
 bool STBTextEditView::doCopy ()
 {
-	if (editState.select_start == editState.select_end)
+	const auto [start, end] = std::minmax (editState.select_start, editState.select_end);
+	if (start == end)
 		return false;
 #if VSTGUI_STB_TEXTEDIT_USE_UNICODE
-	auto txt = toUTF8 ({uString.data () + editState.select_start,
-						static_cast<size_t> (editState.select_end - editState.select_start)});
-	auto dataPackage =
-		CDropSource::create (txt.data (), static_cast<uint32_t> (txt.size ()), IDataPackage::kText);
+	auto txt = toUTF8 ({uString.data () + start, static_cast<size_t> (end - start)});
 #else
-	auto dataPackage =
-		CDropSource::create (getText ().data (), getText ().length (), IDataPackage::kText);
+	auto txt = getText ().getString ().substr (start, end - start);
 #endif
-	getFrame ()->setClipboard (dataPackage);
-	return true;
+	return !txt.empty () && CClipboard::setString (txt.c_str ());
 }
 
 //-----------------------------------------------------------------------------
@@ -594,11 +591,11 @@ void STBTextEditView::setText (const UTF8String& txt)
 {
 	charWidthCache.clear ();
 	CTextLabel::setText (txt);
-	if (editState.select_start != editState.select_end)
-		selectAll ();
 #if VSTGUI_STB_TEXTEDIT_USE_UNICODE
 	uString = toUTF16 (CTextLabel::getText ().getString ());
 #endif
+	if (editState.select_start != editState.select_end)
+		selectAll ();
 }
 
 //-----------------------------------------------------------------------------
@@ -813,7 +810,7 @@ void STBTextEditView::layout (StbTexteditRow* row, STBTextEditView* self, int st
 	auto textWidth = static_cast<float> (
 		std::accumulate (self->charWidthCache.begin (), self->charWidthCache.end (), 0.));
 
-	row->num_chars = static_cast<int> (self->getText ().length ());
+	row->num_chars = getLength (self);
 	row->baseline_y_delta = 1.25;
 	row->ymin = 0.f;
 	row->ymax = static_cast<float> (self->getFont ()->getSize ());
