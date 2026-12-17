@@ -3,8 +3,23 @@
 // distribution and at http://github.com/steinbergmedia/vstgui/LICENSE
 
 #include "waylandclientcontext.h"
+#include "../../cdropsource.h"
+#include "../../tasks.h"
+
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <glib-unix.h>
+#include <iterator>
+#include <limits.h>
+#include <optional>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
 
 #include <string>
+#include <string_view>
 #include <vector>
 #include <algorithm>
 #include <unordered_map>
@@ -38,6 +53,7 @@ struct WaylandGlobals
 
 	wl_compositor* compositor {nullptr};
 	wl_seat* seat {nullptr};
+	wl_data_device_manager* dataDeviceManager {nullptr};
 	wl_shm* shm {nullptr};
 	wl_subcompositor* subcompositor {nullptr};
 	xdg_wm_base* wm_base {nullptr};
@@ -106,6 +122,14 @@ static void handleGlobal (void* data, struct wl_registry* registry, uint32_t nam
 		globals.wm_base = wm_base;
 		return;
 	}
+	if (std::string_view (interface) == wl_data_device_manager_interface.name)
+	{
+		static constexpr uint32_t kVersion = 2;
+		auto object = wl_registry_bind (registry, name, &wl_data_device_manager_interface,
+		                                std::min (kVersion, version));
+		globals.dataDeviceManager = static_cast<wl_data_device_manager*> (object);
+		return;
+	}
 	if (std::string_view (interface) == wl_seat_interface.name)
 	{
 		static constexpr uint32_t kVersion = 8;
@@ -169,6 +193,45 @@ static bool bindGlobals (wl_display* display, WaylandGlobals& globals)
 	return true;
 }
 
+struct ClipboardFormat
+{
+	const char* mime;
+	IDataPackage::Type type;
+};
+
+static constexpr ClipboardFormat clipboardFormats[] = {
+	{"text/uri-list", IDataPackage::kFilePath},
+	{"text/plain;charset=utf-8", IDataPackage::kText},
+	{"text/plain;charset=UTF-8", IDataPackage::kText},
+	{"UTF8_STRING", IDataPackage::kText},
+	{"text/plain", IDataPackage::kText},
+	{"application/octet-stream", IDataPackage::kBinary},
+};
+
+struct ClipboardOffer
+{
+	explicit ClipboardOffer (wl_data_offer* offer) : offer (offer)
+	{
+		static const wl_data_offer_listener listener = {
+			.offer = [] (void* data, wl_data_offer*, const char* mime) {
+				auto self = static_cast<ClipboardOffer*> (data);
+				for (size_t i = 0; i < std::size (clipboardFormats); ++i)
+					if (std::string_view (mime) == clipboardFormats[i].mime)
+						self->formats[i] = true;
+			},
+		};
+		wl_data_offer_add_listener (offer, &listener, this);
+	}
+
+	~ClipboardOffer () { wl_data_offer_destroy (offer); }
+
+	SharedPointer<IDataPackage> receive (wl_display* display, const ClipboardFormat& format,
+	                                     gint64 deadline) const;
+
+	wl_data_offer* offer;
+	bool formats[std::size (clipboardFormats)] {};
+};
+
 //------------------------------------------------------------------------
 // WaylandClientContext::Impl
 //------------------------------------------------------------------------
@@ -180,6 +243,16 @@ struct WaylandClientContext::Impl
 	ContextListeners contextListeners;
 	uint32_t seatCapabilities = 0;
 	StringType seatName;
+
+	wl_data_device* dataDevice {nullptr};
+	wl_data_source* source {nullptr};
+	std::shared_ptr<const std::string> contents;
+	IDataPackage::Type sourceType {IDataPackage::kError};
+	std::optional<uint32_t> serial;
+	std::unique_ptr<ClipboardOffer> pending;
+	std::unique_ptr<ClipboardOffer> selection;
+
+	void initClipboard ();
 
 	void setSeatCapabilities (int capabilities);
 	void notifyListeners (IContextListener::ChangeType changeType);
@@ -362,6 +435,259 @@ void WaylandClientContext::Impl::addOutputsListener ()
 		wl_output_add_listener (output.second.handle, &listener, this);
 }
 
+void WaylandClientContext::Impl::initClipboard ()
+{
+	if (!globals.dataDeviceManager || !globals.seat)
+		return;
+
+	static const wl_data_device_listener listener = {
+		.data_offer = [] (void* data, wl_data_device*, wl_data_offer* offer) {
+			static_cast<Impl*> (data)->pending = std::make_unique<ClipboardOffer> (offer);
+		},
+		.enter = [] (void* data, wl_data_device*, uint32_t, wl_surface*, wl_fixed_t, wl_fixed_t,
+		             wl_data_offer*) { static_cast<Impl*> (data)->pending.reset (); },
+		.leave = [] (void*, wl_data_device*) {},
+		.motion = [] (void*, wl_data_device*, uint32_t, wl_fixed_t, wl_fixed_t) {},
+		.drop = [] (void*, wl_data_device*) {},
+		.selection = [] (void* data, wl_data_device*, wl_data_offer* offer) {
+			auto self = static_cast<Impl*> (data);
+			self->selection = offer ? std::move (self->pending) : nullptr;
+		},
+	};
+	dataDevice = wl_data_device_manager_get_data_device (globals.dataDeviceManager, globals.seat);
+	if (dataDevice)
+		wl_data_device_add_listener (dataDevice, &listener, this);
+}
+
+void WaylandClientContext::closeWayland ()
+{
+	if (impl->source)
+		wl_data_source_destroy (impl->source);
+	if (impl->dataDevice)
+	{
+		if (wl_data_device_get_version (impl->dataDevice) >= WL_DATA_DEVICE_RELEASE_SINCE_VERSION)
+			wl_data_device_release (impl->dataDevice);
+		else
+			wl_data_device_destroy (impl->dataDevice);
+	}
+	if (impl->globals.dataDeviceManager)
+		wl_data_device_manager_destroy (impl->globals.dataDeviceManager);
+	impl = std::make_unique<Impl> ();
+}
+
+void WaylandClientContext::setInputSerial (uint32_t serial) { impl->serial = serial; }
+
+static bool waitForTransfer (int fd, short events, gint64 deadline)
+{
+	pollfd pfd {fd, events, 0};
+	for (;;)
+	{
+		auto remaining = deadline - g_get_monotonic_time ();
+		if (remaining <= 0)
+			return false;
+		auto result = poll (&pfd, 1, static_cast<int> ((remaining + 999) / 1000));
+		if (result >= 0 || errno != EINTR)
+			return result > 0 && (pfd.revents & (events | POLLHUP));
+	}
+}
+
+static void sendData (int fd, const std::string& bytes)
+{
+	sigset_t mask, old, pending;
+	sigemptyset (&mask);
+	sigaddset (&mask, SIGPIPE);
+	if (pthread_sigmask (SIG_BLOCK, &mask, &old) != 0)
+		return;
+	sigpending (&pending);
+
+	auto deadline = g_get_monotonic_time () + G_TIME_SPAN_SECOND;
+	size_t offset = 0;
+	while (offset < bytes.size ())
+	{
+		auto n = write (fd, bytes.data () + offset, bytes.size () - offset);
+		if (n > 0)
+			offset += n;
+		else if (n < 0 && errno == EINTR)
+			continue;
+		else if (n < 0 && errno == EAGAIN && waitForTransfer (fd, POLLOUT, deadline))
+			continue;
+		else
+		{
+			if (n < 0 && errno == EPIPE && !sigismember (&pending, SIGPIPE))
+			{
+				timespec timeout {};
+				while (sigtimedwait (&mask, nullptr, &timeout) < 0 && errno == EINTR) {}
+			}
+			break;
+		}
+	}
+	pthread_sigmask (SIG_SETMASK, &old, nullptr);
+}
+
+bool WaylandClientContext::setClipboard (const SharedPointer<IDataPackage>& data)
+{
+	if (!impl->dataDevice || !impl->serial)
+		return false;
+
+	static const wl_data_source_listener listener = {
+		.target = [] (void*, wl_data_source*, const char*) {},
+		.send = [] (void* data, wl_data_source*, const char*, int fd) {
+			auto bytes = static_cast<Impl*> (data)->contents;
+			auto send = [fd, bytes] {
+				if (g_unix_set_fd_nonblocking (fd, true, nullptr))
+					sendData (fd, *bytes);
+				close (fd);
+			};
+			pollfd pfd {fd, POLLOUT, 0};
+			if (bytes->size () <= PIPE_BUF && poll (&pfd, 1, 0) > 0)
+				send ();
+			else
+				Tasks::schedule (Tasks::backgroundQueue (), std::move (send));
+		},
+		.cancelled = [] (void* data, wl_data_source* source) {
+			auto self = static_cast<Impl*> (data);
+			wl_data_source_destroy (source);
+			self->source = nullptr;
+			self->contents.reset ();
+		},
+	};
+
+	wl_data_source* source = nullptr;
+	if (data)
+	{
+		if (!data->getCount ())
+			return false;
+		auto type = data->getDataType (0);
+		auto bytes = std::make_shared<std::string> ();
+		for (auto item : data.get ())
+		{
+			if (!item.data || item.type != type)
+				return false;
+			auto ptr = static_cast<const char*> (item.data);
+			if (type == IDataPackage::kFilePath)
+			{
+				std::string path (ptr, item.dataSize);
+				auto uri = g_filename_to_uri (path.c_str (), nullptr, nullptr);
+				if (!uri)
+					return false;
+				bytes->append (uri).append ("\r\n");
+				g_free (uri);
+			}
+			else if (type == IDataPackage::kText || type == IDataPackage::kBinary)
+			{
+				bytes->assign (ptr, item.dataSize);
+				break;
+			}
+		}
+		if (bytes->empty ())
+			return false;
+		source = wl_data_device_manager_create_data_source (impl->globals.dataDeviceManager);
+		if (!source)
+			return false;
+		wl_data_source_add_listener (source, &listener, impl.get ());
+		for (const auto& format : clipboardFormats)
+			if (format.type == type)
+				wl_data_source_offer (source, format.mime);
+		impl->contents = std::move (bytes);
+		impl->sourceType = type;
+	}
+	else
+		impl->contents.reset ();
+
+	wl_data_device_set_selection (impl->dataDevice, source, *impl->serial);
+	if (impl->source)
+		wl_data_source_destroy (impl->source);
+	impl->selection.reset ();
+	impl->source = source;
+	wl_display_flush (impl->display);
+	return true;
+}
+
+static SharedPointer<IDataPackage> makePackage (const std::string& bytes, IDataPackage::Type type)
+{
+	if (type == IDataPackage::kFilePath)
+	{
+		auto files = makeOwned<CDropSource> ();
+		auto uris = g_uri_list_extract_uris (bytes.c_str ());
+		for (auto uri = uris; *uri; ++uri)
+		{
+			char* host = nullptr;
+			auto file = g_filename_from_uri (*uri, &host, nullptr);
+			if (file && (!host || !g_ascii_strcasecmp (host, "localhost")))
+				files->add (file, static_cast<uint32_t> (strlen (file)), type);
+			g_free (file);
+			g_free (host);
+		}
+		g_strfreev (uris);
+		if (!files->getCount ())
+			return nullptr;
+		return files;
+	}
+	auto size = static_cast<uint32_t> (bytes.size ());
+	if (type == IDataPackage::kText)
+	{
+		if (size && !bytes.back ())
+			--size;
+		if (!g_utf8_validate (bytes.data (), size, nullptr))
+			return nullptr;
+	}
+	return size ? CDropSource::create (bytes.data (), size, type) : nullptr;
+}
+
+SharedPointer<IDataPackage> ClipboardOffer::receive (wl_display* display,
+                                                     const ClipboardFormat& format,
+                                                     gint64 deadline) const
+{
+	int fds[2];
+	if (pipe2 (fds, O_CLOEXEC) < 0)
+		return nullptr;
+	wl_data_offer_receive (offer, format.mime, fds[1]);
+	close (fds[1]);
+	wl_display_flush (display);
+
+	std::string bytes;
+	SharedPointer<IDataPackage> result;
+	while (waitForTransfer (fds[0], POLLIN, deadline))
+	{
+		char buffer[8192];
+		auto n = read (fds[0], buffer, sizeof (buffer));
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+		{
+			if (n == 0)
+				result = makePackage (bytes, format.type);
+			break;
+		}
+		if (bytes.size () + n > 16 * 1024 * 1024)
+			break;
+		bytes.append (buffer, n);
+	}
+	close (fds[0]);
+	return result;
+}
+
+SharedPointer<IDataPackage> WaylandClientContext::getClipboard () const
+{
+	if (impl->contents)
+		return makePackage (*impl->contents, impl->sourceType);
+	if (!impl->selection)
+		return nullptr;
+
+	auto deadline = g_get_monotonic_time () + G_TIME_SPAN_SECOND;
+	auto& selection = *impl->selection;
+	for (size_t i = 0; i < std::size (clipboardFormats); ++i)
+	{
+		if (!selection.formats[i])
+			continue;
+		if (auto data = selection.receive (impl->display, clipboardFormats[i], deadline))
+			return data;
+		if (g_get_monotonic_time () >= deadline)
+			break;
+	}
+	return nullptr;
+}
+
 //------------------------------------------------------------------------
 // WaylandClientContext
 //------------------------------------------------------------------------
@@ -380,6 +706,7 @@ bool WaylandClientContext::initWayland (wl_display* display)
 
 	impl->addRegistryListener ();
 	impl->addSeatListener ();
+	impl->initClipboard ();
 
 	// Initializes seat capabilities, outputs etc.
 	wl_display_roundtrip (impl->display);

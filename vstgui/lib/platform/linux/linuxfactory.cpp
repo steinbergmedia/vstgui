@@ -256,15 +256,21 @@ PlatformTimerPtr LinuxFactory::createTimer (IPlatformTimerCallback* callback) co
 //------------------------------------------------------------------------
 bool LinuxFactory::setClipboard (const DataPackagePtr& data) const noexcept
 {
-	// TODO: Linux Clipboard Implementation
+#if VSTGUI_ENABLE_WAYLAND_SUPPORT
+	return Wayland::RunLoop::getClientContext ().setClipboard (data);
+#else
 	return false;
+#endif
 }
 
 //------------------------------------------------------------------------
 auto LinuxFactory::getClipboard () const noexcept -> DataPackagePtr
 {
-	// TODO: Linux Clipboard Implementation
+#if VSTGUI_ENABLE_WAYLAND_SUPPORT
+	return Wayland::RunLoop::getClientContext ().getClipboard ();
+#else
 	return nullptr;
+#endif
 }
 
 //-----------------------------------------------------------------------------

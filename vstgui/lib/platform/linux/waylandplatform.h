@@ -7,6 +7,7 @@
 
 #include "../../vstguifwd.h"
 #include "waylandframe.h"
+#include "waylandclientcontext.h"
 #include <atomic>
 #include <memory>
 #include <cairo/cairo.h>
@@ -16,10 +17,6 @@ struct wl_compositor;
 struct wl_subcompositor;
 struct wl_shm;
 struct wl_seat;
-
-namespace WaylandServerDelegate {
-	class IWaylandClientContext;
-}
 
 //------------------------------------------------------------------------
 namespace VSTGUI {
@@ -33,7 +30,6 @@ class Timer;
 //------------------------------------------------------------------------
 struct RunLoop
 {
-	using IWaylandClientContext = WaylandServerDelegate::IWaylandClientContext;
 	static void init (const SharedPointer<IWaylandHost>& waylandHost);
 	static void exit ();
 	static const SharedPointer<IRunLoop> get ();
@@ -41,7 +37,7 @@ struct RunLoop
 	static void flush ();
 
 	static wl_display* getDisplay ();
-	static const IWaylandClientContext& getClientContext ();
+	static WaylandClientContext& getClientContext ();
 	static bool hasPointerInput ();
 	static bool hasKeyboardInput ();
 

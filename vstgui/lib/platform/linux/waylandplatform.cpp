@@ -24,7 +24,6 @@
 #include <xkbcommon/xkbcommon.h>
 //#include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
-#include "waylandclientcontext.h"
 
 //------------------------------------------------------------------------
 namespace VSTGUI {
@@ -142,6 +141,7 @@ struct RunLoop::Impl : IEventHandler
 		device = nullptr;
 
 		RunLoop::get ()->unregisterEventHandler (this);
+		clientContext.closeWayland ();
 
 		flush ();
 
@@ -199,9 +199,7 @@ const SharedPointer<IRunLoop> RunLoop::get ()
 wl_display* RunLoop::getDisplay () { return instance ().impl->display; }
 
 //------------------------------------------------------------------------
-using namespace WaylandServerDelegate;
-
-const IWaylandClientContext& RunLoop::getClientContext ()
+WaylandClientContext& RunLoop::getClientContext ()
 {
 	return instance ().impl->clientContext;
 }
