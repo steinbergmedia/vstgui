@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <cstdio>
 #include <unordered_map>
 
 // Wayland globals
@@ -300,10 +301,8 @@ void WaylandClientContext::Impl::addOutputsListener ()
 			        output.physicalHeight = physical_height;
 			        output.subPixelOrientation = subpixel;
 			        output.transformType = transform;
-			        const std::string_view makeStr {make, sizeof (output.manufacturer)};
-			        std::copy (makeStr.begin (), makeStr.end (), output.manufacturer);
-			        const std::string_view modelStr {model, sizeof (output.model)};
-			        std::copy (modelStr.begin (), modelStr.end (), output.model);
+			        std::snprintf (output.manufacturer, sizeof (output.manufacturer), "%s", make);
+			        std::snprintf (output.model, sizeof (output.model), "%s", model);
 		        }
 	        },
 
