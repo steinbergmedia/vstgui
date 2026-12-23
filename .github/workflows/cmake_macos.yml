@@ -8,7 +8,7 @@ jobs:
 
     strategy:
       matrix:
-        os: [macos-14, macos-15, macos-26]
+        os: [macos-15, macos-26]
 
     steps:
     - uses: actions/checkout@v4
