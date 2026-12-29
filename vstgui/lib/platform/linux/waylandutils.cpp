@@ -421,6 +421,8 @@ void InputHandler::onPointerFrame (void* data, wl_pointer* pointer)
 void InputHandler::dispatch (const PointerEvent& event)
 {
 	CPoint position (wl_fixed_to_int (event.x), wl_fixed_to_int (event.y));
+	Modifiers modifiers;
+	ChildWindow::getCurrentModifiers (modifiers);
 
 	for (ChildWindow* window : windows)
 	{
@@ -428,17 +430,19 @@ void InputHandler::dispatch (const PointerEvent& event)
 		if (frame == nullptr)
 			continue;
 
-		// TODO: wheel, axis, enter, leave, ...
+		auto sendEvent = [&] (MousePositionEvent& mouseEvent) {
+			mouseEvent.mousePosition = position;
+			mouseEvent.modifiers = modifiers;
+			mouseEvent.timestamp = event.time;
+			frame->platformOnEvent (mouseEvent);
+		};
 
 		if ((event.eventMask & InputHandler::kPointerEnter) &&
-		event.focus == window->getSurface ())
+			event.focus == window->getSurface ())
 		{
 			MouseEnterEvent enterEvent;
-			enterEvent.mousePosition = position;
 			enterEvent.buttonState.add ((MouseButton)event.buttonState);
-			enterEvent.timestamp = event.time;
-
-			frame->platformOnEvent (enterEvent);
+			sendEvent (enterEvent);
 		}
 
 		// FIXME: when dragging / manipulating a control, we might also need to forward mouse move
@@ -449,18 +453,14 @@ void InputHandler::dispatch (const PointerEvent& event)
 			if (event.state == WL_POINTER_BUTTON_STATE_RELEASED)
 			{
 				MouseUpEvent upEvent;
-				upEvent.mousePosition = position;
 				upEvent.buttonState.add ((MouseButton)event.buttonState);
-				upEvent.timestamp = event.time;
-				frame->platformOnEvent (upEvent);
+				sendEvent (upEvent);
 			}
 			else
 			{
 				MouseDownEvent downEvent;
-				downEvent.mousePosition = position;
 				downEvent.buttonState.add ((MouseButton)event.buttonState);
-				downEvent.timestamp = event.time;
-				frame->platformOnEvent (downEvent);
+				sendEvent (downEvent);
 			}
 		}
 
@@ -468,21 +468,16 @@ void InputHandler::dispatch (const PointerEvent& event)
 			event.focus == window->getSurface ())
 		{
 			MouseMoveEvent moveEvent;
-			moveEvent.mousePosition = position;
 			moveEvent.buttonState.add ((MouseButton)event.buttonState);
-			moveEvent.timestamp = event.time;
-			frame->platformOnEvent (moveEvent);
+			sendEvent (moveEvent);
 		}
 
 		if ((event.eventMask & InputHandler::kPointerLeave) &&
 			event.previousFocus == window->getSurface ())
 		{
 			MouseExitEvent exitEvent;
-			exitEvent.mousePosition = position;
 			exitEvent.buttonState.add ((MouseButton)event.buttonState);
-			exitEvent.timestamp = event.time;
-
-			frame->platformOnEvent (exitEvent);
+			sendEvent (exitEvent);
 		}
 
 		if ((event.eventMask & InputHandler::kPointerAxis) &&
@@ -492,12 +487,9 @@ void InputHandler::dispatch (const PointerEvent& event)
 				(event.eventMask & InputHandler::kPointerAxis120))
 			{
 				MouseWheelEvent wheelEvent;
-				wheelEvent.mousePosition = position;
 				wheelEvent.deltaX = event.axes[0].discrete / kWheelClick;
 				wheelEvent.deltaY = event.axes[1].discrete / kWheelClick;
-				wheelEvent.timestamp = event.time;
-
-				frame->platformOnEvent (wheelEvent);
+				sendEvent (wheelEvent);
 			}
 		}
 	}
@@ -546,6 +538,7 @@ struct KeyboardHandler : public wl_keyboard_listener
 
 	wl_keyboard* keyboard = nullptr;
 	KeyboardInputEvent keyboardEvent;
+	Modifiers currentModifiers;
 	bool initialized;
 	std::vector<ChildWindow*> windows;
 
@@ -767,6 +760,15 @@ void ChildWindow::setFrame (IPlatformFrameCallback* frame) { frameCallback = fra
 //------------------------------------------------------------------------
 IPlatformFrameCallback* ChildWindow::getFrame () const { return frameCallback; }
 
+bool ChildWindow::getCurrentModifiers (Modifiers& modifiers)
+{
+	const auto& handler = KeyboardHandler::instance ();
+	if (!handler.keyboard)
+		return false;
+	modifiers = handler.currentModifiers;
+	return true;
+}
+
 //------------------------------------------------------------------------
 void ChildWindow::commit (const CRect& rect)
 {
@@ -949,6 +951,7 @@ void KeyboardHandler::terminate ()
 	if (keyboard)
 		wl_keyboard_destroy (keyboard);
 	keyboard = nullptr;
+	currentModifiers.clear ();
 
 	initialized = false;
 }
@@ -1035,6 +1038,7 @@ void KeyboardHandler::onKeyboardKeymap (void* data, struct wl_keyboard* wl_keybo
 	xkb_state_unref (This->xkb_state);
 	This->xkb_state = xkb_state_new (This->skeymap);
 
+	This->currentModifiers.clear ();
 	This->keyboardEvent.eventMask = KeyboardEventMask::kKeyboardKeymap;
 }
 
@@ -1058,6 +1062,7 @@ void KeyboardHandler::onKeyboardLeave (void* data, struct wl_keyboard* wl_keyboa
 	event.eventMask = KeyboardEventMask::kKeyboardLeave;
 
 	auto* This = static_cast<KeyboardHandler*> (data);
+	This->currentModifiers.clear ();
 	This->dispatch (event);
 }
 
@@ -1112,8 +1117,20 @@ void KeyboardHandler::onKeyboardModifiers (void* data, struct wl_keyboard* wl_ke
 										   uint32_t group)
 {
 	auto* This = static_cast<KeyboardHandler*> (data);
-	// todo: what does this do??? Is it necessary? We assume it does! ;)
-	xkb_state_update_mask (This->xkb_state, mods_depressed, mods_latched, mods_locked, 0, 0, group);
+	auto* state = This->xkb_state;
+	if (!state)
+		return;
+	xkb_state_update_mask (state, mods_depressed, mods_latched, mods_locked, 0, 0, group);
+	auto& modifiers = This->currentModifiers;
+	modifiers.clear ();
+	if (xkb_state_mod_name_is_active (state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0)
+		modifiers.add (ModifierKey::Shift);
+	if (xkb_state_mod_name_is_active (state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0)
+		modifiers.add (ModifierKey::Control);
+	if (xkb_state_mod_name_is_active (state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0)
+		modifiers.add (ModifierKey::Alt);
+	if (xkb_state_mod_name_is_active (state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0)
+		modifiers.add (ModifierKey::Super);
 }
 
 //------------------------------------------------------------------------

@@ -42,6 +42,7 @@ public:
 
 	void setFrame (IPlatformFrameCallback* frame);
 	IPlatformFrameCallback* getFrame () const;
+	static bool getCurrentModifiers (Modifiers& modifiers);
 	void setSize (const CRect& rect);
 	const CPoint& getSize () const;
 	void* getBuffer () const;
